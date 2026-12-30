@@ -252,6 +252,10 @@ public:
 	void GetVPParams(D3D11_VIDEO_PROCESSOR_CAPS& caps, UINT& rateConvIndex, D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS& rateConvCaps);
 	BOOL IsPqSupported() { return m_bConvSupportedG2084; }
 
+	ID3D11Texture2D* PendingInputTexture() {
+		// Rotation always moves the oldest texture to the back.
+		return m_VideoTextures.Size() ? *m_VideoTextures.GetTexture(0) : nullptr;
+	}
 	ID3D11Texture2D* GetNextInputTexture(const D3D11_VIDEO_FRAME_FORMAT vframeFormat);
 	void SetInputVideoData(ID3D11Texture2D* pTexture, IMediaSample* pSample, UINT ArraySlice, const D3D11_VIDEO_FRAME_FORMAT vframeFormat);
 	void ResetFrameOrder();

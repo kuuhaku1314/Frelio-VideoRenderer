@@ -24,6 +24,7 @@
 #include "DX11Helper.h"
 #include "IVideoRenderer.h"
 
+#include "SurfaceOptions.h"
 #include "D3D11VP.h"
 
 int ValueDXVA2toD3D11(const DXVA2_Fixed32 fixed, const D3D11_VIDEO_PROCESSOR_FILTER_RANGE& range)
@@ -423,6 +424,22 @@ HRESULT CD3D11VP::InitInputTextures(ID3D11Device* pDevice)
 	for (UINT i = 0; i < m_VideoTextures.Size(); i++) {
 		ID3D11Texture2D** ppTexture = m_VideoTextures.GetTexture(i);
 		D3D11_TEXTURE2D_DESC texdesc = CreateTex2DDesc(m_srcFormat, m_srcWidth, m_srcHeight, Tex2D_Default);
+
+		if (frelio::enabled(L"FRELIO_GPU_UAV") && !frelio::enabled(L"FRELIO_MPCVR_STOCK") &&
+				(m_srcFormat == DXGI_FORMAT_NV12 || m_srcFormat == DXGI_FORMAT_P010)) {
+			auto writable = texdesc;
+			writable.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+			CComPtr<ID3D11Texture2D> input;
+			if (SUCCEEDED(pDevice->CreateTexture2D(&writable, nullptr, &input))) {
+				D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC vd{};
+				vd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+				hr = m_pVideoDevice->CreateVideoProcessorInputView(input, m_pVideoProcessorEnum, &vd, m_VideoTextures.GetInputView(i));
+				if (SUCCEEDED(hr)) {
+					*ppTexture = input.Detach();
+					continue;
+				}
+			}
+		}
 
 		hr = pDevice->CreateTexture2D(&texdesc, nullptr, ppTexture);
 		if (S_OK == hr) {

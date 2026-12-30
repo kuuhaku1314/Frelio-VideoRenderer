@@ -161,7 +161,8 @@ struct Settings_t {
 		bInterpolateAt50pct             = true;
 		bUseDither                      = true;
 		bDeintBlend                     = false;
-		iSwapEffect                     = SWAPEFFECT_Flip;
+		// The windowed SDR path tries low-latency Flip, with Discard as its fallback.
+		iSwapEffect                     = SWAPEFFECT_Discard;
 		bExclusiveFS                    = false;
 		bVBlankBeforePresent            = false;
 		bAdjustPresentTime              = true;

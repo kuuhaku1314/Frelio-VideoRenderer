@@ -453,6 +453,7 @@ CDX11VideoProcessor::CDX11VideoProcessor(CMpcVideoRenderer* pFilter, const Setti
 
 CDX11VideoProcessor::~CDX11VideoProcessor()
 {
+	if (m_presentTimer) CloseHandle(m_presentTimer);
 	for (const auto& [displayName, state] : m_hdrModeSavedState) {
 		DisplayConfig_t displayConfig = {};
 		if (GetDisplayConfig(displayName.c_str(), displayConfig)) {
@@ -637,7 +638,7 @@ HRESULT CDX11VideoProcessor::Init(const HWND hwnd, const bool displayHdrChanged,
 
 	DLog(L"CDX11VideoProcessor::Init() : D3D11CreateDevice() successfully with feature level {}.{}", (featurelevel >> 12), (featurelevel >> 8) & 0xF);
 
-	hr = SetDevice(pDevice, nullptr);
+	hr = SetDevice(pDevice, nullptr, true);
 	pDevice->Release();
 
 	if (S_OK == hr) {
@@ -663,6 +664,12 @@ bool CDX11VideoProcessor::Initialized()
 void CDX11VideoProcessor::ReleaseVP()
 {
 	DLog(L"CDX11VideoProcessor::ReleaseVP()");
+	m_cuda.close();
+	for (auto& texture : m_cpuUpload) {
+		texture.Release();
+	}
+	m_uploadIndex = 0;
+	m_stagingFailed = m_useStaging = m_fastUpload = false;
 
 	m_pFilter->ResetStreamingTimes2();
 	m_RenderStats.Reset();
@@ -777,6 +784,12 @@ void CDX11VideoProcessor::ReleaseDevice()
 
 void CDX11VideoProcessor::ReleaseSwapChain()
 {
+	m_trialFlipActive = false;
+	if (m_savedFrameLatency) {
+		CComQIPtr<IDXGIDevice1> device(m_pDevice);
+		if (device) device->SetMaximumFrameLatency(m_savedFrameLatency);
+		m_savedFrameLatency = 0;
+	}
 	if (m_pDXGISwapChain1) {
 		m_pDXGISwapChain1->SetFullscreenState(FALSE, nullptr);
 	}
@@ -1221,6 +1234,43 @@ void CDX11VideoProcessor::CalcStatsParams()
 	}
 }
 
+// A DYNAMIC texture can stall VP work behind CUDA. Allow a busy staging
+// slot to fall back to the original path without waiting or reusing pixels.
+bool CDX11VideoProcessor::TryStagedUpload(const BYTE* data)
+{
+	if (!m_useStaging || m_stagingFailed || !m_D3D11VP.IsReady() || !m_TexSrcVideo.pTexture
+			|| m_SampleFormat != D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE
+			|| (m_srcDXGIFormat != DXGI_FORMAT_NV12 && m_srcDXGIFormat != DXGI_FORMAT_P010)
+			|| m_srcPitch <= 0 || m_srcLines != m_srcHeight * 3 / 2) {
+		return false;
+	}
+
+	auto& texture = m_cpuUpload[m_uploadIndex++ % 2];
+	if (!texture) {
+		D3D11_TEXTURE2D_DESC desc{};
+		m_TexSrcVideo.pTexture->GetDesc(&desc);
+		desc.Usage = D3D11_USAGE_STAGING;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		desc.BindFlags = desc.MiscFlags = 0;
+		if (desc.Width != m_srcWidth || desc.Height != m_srcHeight || desc.Format != m_srcDXGIFormat
+				|| FAILED(m_pDevice->CreateTexture2D(&desc, nullptr, &texture))) {
+			m_stagingFailed = true;
+			return false;
+		}
+	}
+
+	D3D11_MAPPED_SUBRESOURCE mapped{};
+	const HRESULT hr = m_pDeviceContext->Map(texture, 0, D3D11_MAP_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+	if (FAILED(hr)) {
+		m_stagingFailed = hr != DXGI_ERROR_WAS_STILL_DRAWING;
+		return false;
+	}
+	m_pCopyPlaneFn(m_srcLines, (BYTE*)mapped.pData, mapped.RowPitch, data, m_srcPitch);
+	m_pDeviceContext->Unmap(texture, 0);
+	m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat), texture);
+	return true;
+}
+
 HRESULT CDX11VideoProcessor::MemCopyToTexSrcVideo(const BYTE* srcData, const int srcPitch)
 {
 	HRESULT hr = S_FALSE;
@@ -1262,7 +1312,7 @@ HRESULT CDX11VideoProcessor::MemCopyToTexSrcVideo(const BYTE* srcData, const int
 	return hr;
 }
 
-HRESULT CDX11VideoProcessor::SetDevice(ID3D11Device *pDevice, ID3D11DeviceContext *pContext)
+HRESULT CDX11VideoProcessor::SetDevice(ID3D11Device *pDevice, ID3D11DeviceContext *pContext, bool privateDevice)
 {
 	DLog(L"CDX11VideoProcessor::SetDevice()");
 
@@ -1273,6 +1323,7 @@ HRESULT CDX11VideoProcessor::SetDevice(ID3D11Device *pDevice, ID3D11DeviceContex
 	CheckPointer(pDevice, E_POINTER);
 
 	HRESULT hr = pDevice->QueryInterface(IID_PPV_ARGS(&m_pDevice));
+	m_privateDevice = privateDevice;
 	if (FAILED(hr)) {
 		return hr;
 	}
@@ -1545,7 +1596,29 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 			L"CDX11VideoProcessor::InitSwapChain() : Invalid window size {}x{}, use {}x{}",
 			m_windowRect.Width(), m_windowRect.Height(), desc1.Width, desc1.Height);
 
-		hr = m_pDXGIFactory2->CreateSwapChainForHwnd(m_pDevice, m_hWnd, &desc1, nullptr, nullptr, &m_pDXGISwapChain1);
+		// Only override the legacy windowed SDR path on our own D3D11 device.
+		const bool trial = m_privateDevice && desc1.SwapEffect == DXGI_SWAP_EFFECT_DISCARD
+			&& IsWindows10OrGreater() && frelio::enabled(L"FRELIO_MPC_FLIP") && !frelio::enabled(L"FRELIO_MPCVR_STOCK");
+		if (trial) {
+			const auto legacy = desc1;
+			desc1.BufferCount = 2;
+			desc1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+			hr = m_pDXGIFactory2->CreateSwapChainForHwnd(m_pDevice, m_hWnd, &desc1, nullptr, nullptr, &m_pDXGISwapChain1);
+			if (SUCCEEDED(hr)) {
+				CComQIPtr<IDXGIDevice1> device(m_pDevice);
+				m_trialFlipActive = true;
+				UINT previous = 0;
+				if (device && SUCCEEDED(device->GetMaximumFrameLatency(&previous)) && previous > 1
+						&& SUCCEEDED(device->SetMaximumFrameLatency(1))) {
+					m_savedFrameLatency = previous;
+				}
+			} else {
+				desc1 = legacy;
+			}
+		}
+		if (!m_pDXGISwapChain1) {
+			hr = m_pDXGIFactory2->CreateSwapChainForHwnd(m_pDevice, m_hWnd, &desc1, nullptr, nullptr, &m_pDXGISwapChain1);
+		}
 		DLogIf(FAILED(hr), L"CDX11VideoProcessor::InitSwapChain() : CreateSwapChainForHwnd() failed with error {}", HR2Str(hr));
 
 		m_lastFullscreenHMonitor = nullptr;
@@ -1996,6 +2069,10 @@ BOOL CDX11VideoProcessor::InitMediaType(const CMediaType* pmt)
 
 HRESULT CDX11VideoProcessor::InitializeD3D11VP(const FmtConvParams_t& params, const UINT width, const UINT height, const CMediaType* pmt)
 {
+	for (auto& texture : m_cpuUpload) {
+		texture.Release();
+	}
+	m_stagingFailed = false;
 	if (!m_D3D11VP.IsVideoDeviceOk()) {
 		return E_ABORT;
 	}
@@ -2180,6 +2257,36 @@ BOOL CDX11VideoProcessor::GetAlignmentSize(const CMediaType& mt, SIZE& Size)
 	return FALSE;
 }
 
+// A decoder can advertise interlacing but mark a complete progressive frame.
+// Read flags only. Do not materialize the CUDA lease just to check the layout.
+static bool SampleFieldFlags(IMediaSample* sample, DWORD& flags)
+{
+	CComQIPtr<IMediaSample2> info(sample);
+	AM_SAMPLE2_PROPERTIES props{};
+	if (!info || FAILED(info->GetProperties(sizeof(props), (BYTE*)&props))) return false;
+	flags = props.dwTypeSpecificFlags;
+	return true;
+}
+
+static bool CompleteWeave(DWORD flags)
+{
+	return (flags & (AM_VIDEO_FLAG_WEAVE | AM_VIDEO_FLAG_FIELD_MASK | AM_VIDEO_FLAG_REPEAT_FIELD)) == AM_VIDEO_FLAG_WEAVE;
+}
+
+void CDX11VideoProcessor::PrimeGpu(IMediaSample* sample)
+{
+	if (m_D3D11VP.IsReady() && m_pDevice && m_pDeviceContext &&
+			(m_srcDXGIFormat == DXGI_FORMAT_NV12 || m_srcDXGIFormat == DXGI_FORMAT_P010)) {
+		if (CComQIPtr<frelio::ISample> link = sample) {
+			CComPtr<frelio::IFrame> frame;
+			DWORD flags = 0;
+			if (link->Frame(&frame) == S_OK && (!m_bInterlaced || (SampleFieldFlags(sample, flags) && CompleteWeave(flags)))) {
+				m_cuda.prepare(m_pDevice, m_pDeviceContext, frame, m_srcWidth, m_srcHeight, m_srcDXGIFormat);
+			}
+		}
+	}
+}
+
 HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 {
 	REFERENCE_TIME rtStart, rtEnd;
@@ -2192,14 +2299,38 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 	m_rtStart = rtStart;
 	CRefTime rtClock(rtStart);
 
-	HRESULT hr = CopySample(pSample);
+	m_fastUpload = false;
+	const bool timed = m_pFilter->m_filterState == State_Running && m_pFilter->HighRefresh(rtFrameDur)
+		&& m_bAdjustPresentTime && !m_bVBlankBeforePresent;
+	m_useStaging = timed && !m_bInterlaced;
+	// Keep the pulse local to this invocation. Repaints, second fields and
+	// samples without an attached GPU ticket never notify the bridge.
+#ifdef FRELIO_TRACE
+	pacing::mark(pacing::PreCopy);
+#endif
+	bool gpuOutput = false;
+	CComQIPtr<frelio::IPulse> pulse(pSample);
+	const int refreshUs = m_pFilter->FeedbackRefreshUs();
+	const bool feedback = pulse && m_privateDevice && m_bAdjustPresentTime && !m_bVBlankBeforePresent
+			&& m_pFilter->m_filterState == State_Running && m_D3D11VP.IsReady()
+			&& refreshUs > 0 && rtFrameDur > 0 && rtFrameDur <= 1000000
+			&& pulse->Begin(int((rtFrameDur + 5) / 10), refreshUs);
+	HRESULT hr = CopySample(pSample, gpuOutput);
+#ifdef FRELIO_TRACE
+	pacing::mark(pacing::Copy);
+#endif
 	if (FAILED(hr)) {
 		m_RenderStats.failed++;
 		return hr;
 	}
 
+	// A successful GPU transfer also confirms complete WEAVE samples. Keep
+	// CPU staging unchanged for streams flagged as interlaced.
+	if (gpuOutput) m_useStaging = timed;
+	if (pulse) pulse->Notify(gpuOutput ? 4 : 5);
+
 	// always Render(1) a frame after CopySample()
-	hr = Render(1, rtStart);
+	hr = RenderFrame(1, rtStart, feedback && gpuOutput ? pulse.p : nullptr);
 	m_pFilter->m_DrawStats.Add(GetPreciseTick());
 	if (m_pFilter->m_filterState == State_Running) {
 		m_pFilter->StreamTime(rtClock);
@@ -2239,7 +2370,7 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 	return hr;
 }
 
-HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample, bool& gpuOutput)
 {
 	CheckPointer(m_pDXGISwapChain1, E_FAIL);
 
@@ -2248,19 +2379,15 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
 	// Get frame type
 	m_SampleFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE; // Progressive
 	m_bDoubleFrames = false;
-	if (m_bInterlaced) {
-		if (CComQIPtr<IMediaSample2> pMS2 = pSample) {
-			AM_SAMPLE2_PROPERTIES props;
-			if (SUCCEEDED(pMS2->GetProperties(sizeof(props), (BYTE*)&props))) {
-				if ((props.dwTypeSpecificFlags & AM_VIDEO_FLAG_WEAVE) == 0) {
-					if (props.dwTypeSpecificFlags & AM_VIDEO_FLAG_FIELD1FIRST) {
-						m_SampleFormat = D3D11_VIDEO_FRAME_FORMAT_INTERLACED_TOP_FIELD_FIRST; // Top-field first
-					} else {
-						m_SampleFormat = D3D11_VIDEO_FRAME_FORMAT_INTERLACED_BOTTOM_FIELD_FIRST; // Bottom-field first
-					}
-					m_bDoubleFrames = m_iVPDeinterlacing && m_bDeintDouble && m_D3D11VP.IsReady();
-				}
-			}
+	bool gpuFrame = !m_bInterlaced;
+	DWORD flags = 0;
+	if (m_bInterlaced && SampleFieldFlags(pSample, flags)) {
+		gpuFrame = CompleteWeave(flags);
+		if ((flags & AM_VIDEO_FLAG_WEAVE) == 0) {
+			m_SampleFormat = (flags & AM_VIDEO_FLAG_FIELD1FIRST)
+				? D3D11_VIDEO_FRAME_FORMAT_INTERLACED_TOP_FIELD_FIRST
+				: D3D11_VIDEO_FRAME_FORMAT_INTERLACED_BOTTOM_FIELD_FIRST;
+			m_bDoubleFrames = m_iVPDeinterlacing && m_bDeintDouble && m_D3D11VP.IsReady();
 		}
 	}
 
@@ -2623,15 +2750,42 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
 			updateStats = true;
 		}
 
+		if (CComQIPtr<frelio::ISample> link = pSample) {
+			CComPtr<frelio::IFrame> frame;
+			if (link->Frame(&frame) == S_OK) {
+				if (m_D3D11VP.IsReady() && gpuFrame && m_SampleFormat == D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE &&
+						(m_srcDXGIFormat == DXGI_FORMAT_NV12 || m_srcDXGIFormat == DXGI_FORMAT_P010) &&
+						m_cuda.send(m_pDevice, m_pDeviceContext, frame, pSample, m_srcWidth, m_srcHeight, m_srcDXGIFormat, m_srcPitch, m_D3D11VP.PendingInputTexture())) {
+					auto *dst = m_D3D11VP.GetNextInputTexture(m_SampleFormat);
+					if (!dst) return E_FAIL;
+					if (!m_cuda.direct()) m_pDeviceContext->CopyResource(dst, m_cuda.output);
+					gpuOutput = true;
+					m_fastUpload = true;
+					if (updateStats) UpdateStatsStatic();
+					m_RenderStats.copyticks = GetPreciseTick() - tick;
+					return S_OK;
+				}
+				// Materialize this exact sample on any interop or layout failure.
+				// Never let a failed GetPointer fall through to an old VP texture.
+				BYTE* fallback = nullptr;
+				if (m_srcPitch <= 0 || int64_t(m_srcPitch) * m_srcLines > pSample->GetActualDataLength() ||
+						pSample->GetPointer(&fallback) != S_OK || !fallback) return E_FAIL;
+				m_cuda.fallback();
+			}
+		}
 		BYTE* data = nullptr;
 		const int size = pSample->GetActualDataLength();
 		if (size >= abs(m_srcPitch) * (int)m_srcLines && S_OK == pSample->GetPointer(&data)) {
 			// do not use UpdateSubresource for D3D11 VP here
 			// because it can cause green screens and freezes on some configurations
-			hr = MemCopyToTexSrcVideo(data, m_srcPitch);
-			if (m_D3D11VP.IsReady()) {
-				// ID3D11VideoProcessor does not use textures with D3D11_CPU_ACCESS_WRITE flag
-				m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat), m_TexSrcVideo.pTexture);
+			if (TryStagedUpload(data)) {
+				m_fastUpload = true;
+				hr = S_OK;
+			} else {
+				hr = MemCopyToTexSrcVideo(data, m_srcPitch);
+				if (SUCCEEDED(hr) && m_D3D11VP.IsReady()) {
+					m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat), m_TexSrcVideo.pTexture);
+				}
 			}
 		}
 	}
@@ -2645,7 +2799,48 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
 	return hr;
 }
 
+bool CDX11VideoProcessor::WaitForPresent(REFERENCE_TIME start)
+{
+	// The audio reference clock remains authoritative. Never accumulate a
+	// relative sleep error across frames. Limit this to progressive playback.
+	const int half = m_pFilter->HalfRefreshTicks();
+	if (!m_precisePresent || !m_trialFlipActive || !half || !m_useStaging || !m_fastUpload || m_timerUnavailable
+			|| m_UsedSwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD || !m_privateDevice
+			|| start == INVALID_TIME || m_pFilter->m_filterState != State_Running) return false;
+	if (!m_presentTimer) {
+		m_presentTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+			TIMER_MODIFY_STATE | SYNCHRONIZE);
+		if (!m_presentTimer) {
+			m_timerUnavailable = true;
+			return false;
+		}
+	}
+	CRefTime now;
+	if (FAILED(m_pFilter->StreamTime(now))) return false;
+	// The previous 150 Hz ETW run placed the median scan-out 1.16 ms after
+	// PTS. Reserve 1 ms of submission time in addition to half a refresh.
+	const auto remaining = start - REFERENCE_TIME(now) - half - 10000;
+	if (remaining <= 0) return true;
+	if (remaining > 200000) return false;
+	LARGE_INTEGER delay;
+	delay.QuadPart = -remaining;
+	if (!SetWaitableTimer(m_presentTimer, &delay, 0, nullptr, nullptr, FALSE)) return false;
+#ifdef FRELIO_TRACE
+	if (pacing::current) pacing::current->requested=remaining;
+	const auto status=WaitForSingleObject(m_presentTimer, 24);
+	if (pacing::current) pacing::current->timeout=status;
+	return status==WAIT_OBJECT_0;
+#else
+	return WaitForSingleObject(m_presentTimer, 24) == WAIT_OBJECT_0;
+#endif
+}
+
 HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTime)
+{
+	return RenderFrame(field, frameStartTime, nullptr);
+}
+
+HRESULT CDX11VideoProcessor::RenderFrame(int field, REFERENCE_TIME frameStartTime, frelio::IPulse* pulse)
 {
 	CheckPointer(m_TexSrcVideo.pTexture, E_FAIL);
 	CheckPointer(m_pDXGISwapChain1, E_FAIL);
@@ -2837,6 +3032,9 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 
 	uint64_t tick3 = GetPreciseTick();
 	m_RenderStats.paintticks = tick3 - tick1;
+#ifdef FRELIO_TRACE
+	pacing::mark(pacing::Paint);
+#endif
 
 	if (m_bVBlankBeforePresent && m_pDXGIOutput) {
 		hr = m_pDXGIOutput->WaitForVBlank();
@@ -2844,12 +3042,40 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 	}
 
 	if (m_bAdjustPresentTime) {
-		SyncFrameToStreamTime(frameStartTime);
+		// Submit while the reference clock still leaves time before Present.
+		// Flush does not wait for completion. Keep the normal vblank interval.
+		if (m_fastUpload && field == 1 && m_pFilter->m_filterState == State_Running) {
+			m_pDeviceContext->Flush();
+			if (pulse) pulse->Notify(2);
+		}
+#ifdef FRELIO_TRACE
+		pacing::mark(pacing::Submit);
+#endif
+		if (!WaitForPresent(frameStartTime)) SyncFrameToStreamTime(frameStartTime);
 	}
 
 	g_bPresent = true;
+#ifdef FRELIO_TRACE
+	pacing::mark(pacing::Target);
+#endif
 	hr = m_pDXGISwapChain1->Present(1, 0);
+#ifdef FRELIO_TRACE
+	pacing::mark(pacing::Flip);
+#endif
 	g_bPresent = false;
+	if (pulse && hr == S_OK) pulse->Notify(3);
+#ifdef FRELIO_TRACE
+	if (auto* e=pacing::current) {
+		DXGI_FRAME_STATISTICS st{};
+		m_pDXGISwapChain1->GetLastPresentCount(&e->id);
+		e->hr=m_pDXGISwapChain1->GetFrameStatistics(&st);
+		if (SUCCEEDED(e->hr)) {
+			e->seen=st.PresentCount; e->refresh=st.PresentRefreshCount;
+			e->sync=st.SyncRefreshCount; e->syncQpc=st.SyncQPCTime.QuadPart;
+		}
+	}
+	pacing::mark(pacing::Stats);
+#endif
 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
 
 	m_RenderStats.presentticks = GetPreciseTick() - tick3;
@@ -4122,6 +4348,7 @@ void CDX11VideoProcessor::SetStereo3dTransform(int value)
 
 void CDX11VideoProcessor::Flush()
 {
+	m_cuda.flush();
 	if (m_D3D11VP.IsReady()) {
 		m_D3D11VP.ResetFrameOrder();
 	}

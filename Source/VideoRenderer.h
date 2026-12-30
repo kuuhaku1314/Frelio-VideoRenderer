@@ -74,7 +74,7 @@ const AMOVIESETUP_MEDIATYPE sudPinTypesIn[] = {
 
 class CVideoRendererInputPin;
 
-class __declspec(uuid("71F080AA-8661-4093-B15E-4F6903E77D0A"))
+class __declspec(uuid("719B1B65-4E5C-4D9A-9436-36D172590B2B"))
 	CMpcVideoRenderer
 	: public CBaseVideoRenderer2
 	, public IKsPropertySet
@@ -97,6 +97,9 @@ private:
 
 	// Options
 	Settings_t m_Sets;
+#ifdef FRELIO_TRACE
+	pacing::Buffer m_pacing;
+#endif
 
 	FILTER_STATE m_filterState = State_Stopped;
 	bool m_bFlushing = false;
@@ -151,6 +154,7 @@ public:
 	HRESULT CheckMediaType(const CMediaType *pmt) override;
 	HRESULT SetMediaType(const CMediaType *pmt) override;
 	HRESULT DoRenderSample(IMediaSample* pSample) override;
+	BOOL ScheduleSample(IMediaSample* pSample) override;
 	HRESULT Receive(IMediaSample* pMediaSample) override;
 
 	HRESULT BeginFlush() override;

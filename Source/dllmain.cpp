@@ -41,25 +41,64 @@ const AMOVIESETUP_PIN sudpPins[] = {
 };
 
 const AMOVIESETUP_FILTER sudFilter[] = {
-	{&__uuidof(CMpcVideoRenderer), L"MPC Video Renderer", MERIT_DO_NOT_USE, (UINT)std::size(sudpPins), sudpPins, CLSID_LegacyAmFilterCategory},
+	{&__uuidof(CMpcVideoRenderer), L"Frelio Video Renderer", MERIT_DO_NOT_USE, (UINT)std::size(sudpPins), sudpPins, CLSID_LegacyAmFilterCategory},
 };
 
 CFactoryTemplate g_Templates[] = {
 	{sudFilter[0].strName, &__uuidof(CMpcVideoRenderer), CreateInstance<CMpcVideoRenderer>, nullptr, &sudFilter[0]},
-	{L"MainProp", &__uuidof(CVRMainPPage), CreateInstance<CVRMainPPage>, nullptr, nullptr},
-	{L"InfoProp", &__uuidof(CVRInfoPPage), CreateInstance<CVRInfoPPage>, nullptr, nullptr}
+	{L"Frelio Video Renderer Settings", &__uuidof(CVRMainPPage), CreateInstance<CVRMainPPage>, nullptr, nullptr},
+	{L"Frelio Video Renderer Information", &__uuidof(CVRInfoPPage), CreateInstance<CVRInfoPPage>, nullptr, nullptr}
 };
 
 int g_cTemplates = (int)std::size(g_Templates);
 
+// Serialize a repair and a concurrent uninstall. The CLSIDs are private to
+// Frelio, but the user may have moved a newer copy to another installation.
+static HRESULT UpdateRegistration(bool install)
+{
+	// BaseClasses uses MAX_PATH buffers. Never silently register a truncated path.
+	wchar_t path[MAX_PATH]{};
+	const DWORD length = GetModuleFileNameW(g_hInst, path, MAX_PATH);
+	if (!length) return HRESULT_FROM_WIN32(GetLastError());
+	if (length >= MAX_PATH) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+
+	ATL::CHandle mutex(CreateMutexW(nullptr, FALSE, L"Global\\FrelioVideoRenderer.719B1B65.Registration"));
+	if (!mutex) return HRESULT_FROM_WIN32(GetLastError());
+	const DWORD locked = WaitForSingleObject(mutex, 10000);
+	if (locked == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
+	if (locked != WAIT_OBJECT_0 && locked != WAIT_ABANDONED) return HRESULT_FROM_WIN32(ERROR_BUSY);
+	struct Unlock {
+		HANDLE mutex;
+		~Unlock() { ReleaseMutex(mutex); }
+	} unlock{mutex};
+
+	if (!install) {
+		bool found = false;
+		for (const auto& entry : g_Templates) {
+			wchar_t guid[40]{}, key[80]{}, owner[MAX_PATH]{};
+			if (!StringFromGUID2(*entry.m_ClsID, guid, 40)) return E_FAIL;
+			swprintf_s(key, L"CLSID\\%s\\InprocServer32", guid);
+			DWORD size = sizeof(owner);
+			const auto error = RegGetValueW(HKEY_CLASSES_ROOT, key, nullptr, RRF_RT_REG_SZ, nullptr, owner, &size);
+			if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
+			if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
+			if (CompareStringOrdinal(path, -1, owner, -1, TRUE) != CSTR_EQUAL)
+				return HRESULT_FROM_WIN32(ERROR_NOT_OWNER);
+			found = true;
+		}
+		if (!found) return S_OK;
+	}
+	return AMovieDllRegisterServer2(install);
+}
+
 STDAPI DllRegisterServer()
 {
-	return AMovieDllRegisterServer2(TRUE);
+	return UpdateRegistration(true);
 }
 
 STDAPI DllUnregisterServer()
 {
-	return AMovieDllRegisterServer2(FALSE);
+	return UpdateRegistration(false);
 }
 
 extern "C" BOOL WINAPI DllEntryPoint(HINSTANCE, ULONG, LPVOID);

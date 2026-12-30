@@ -499,6 +499,8 @@ HRESULT CBaseVideoRenderer2::ShouldDrawSampleNow(IMediaSample *pMediaSample,
     // later than we think when the picture appears.  To compensate a bit
     // we bias the media samples by -8mSec i.e. 80000 UNITs.
     // We don't ever make a stream time negative (call it paranoia)
+    const auto half = HighRefresh(*ptrEnd - *ptrStart) && *ptrStart >= 80000
+        ? m_halfRefreshTicks.load(std::memory_order_relaxed) : 0;
     if (*ptrStart>=80000) {
         *ptrStart -= 80000;
         *ptrEnd -= 80000;       // bias stop to to retain valid frame duration
@@ -522,7 +524,9 @@ HRESULT CBaseVideoRenderer2::ShouldDrawSampleNow(IMediaSample *pMediaSample,
     // may actually be late (or more likely early if there is a big time
     // gap) by a very long time.
     const int trTrueLate = TimeDiff(trRealStream - *ptrStart);
-    const int trLate = trTrueLate;
+    // Keep the original 8 ms preparation deadline and statistics.
+    // Predict presentation lateness using half the current scan period.
+    const int trLate = half ? TimeDiff(trRealStream - *ptrStart + half - 80000) : trTrueLate;
 
     // Send quality control messages upstream, measured against target
     HRESULT hr = SendQuality(trLate, trRealStream);
@@ -579,7 +583,8 @@ HRESULT CBaseVideoRenderer2::ShouldDrawSampleNow(IMediaSample *pMediaSample,
     {
         // We never mix in a negative wait.  This causes us to believe in fast machines
         // slightly more.
-        int trL = trLate<0 ? -trLate : 0;
+        // Use actual preparation slack, not a prediction of scan-out.
+        int trL = trTrueLate < 0 ? -trTrueLate : 0;
         trWaitAvg = (trL + m_trWaitAvg*(AVGPERIOD-1))/AVGPERIOD;
     }
 

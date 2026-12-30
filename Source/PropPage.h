@@ -24,7 +24,7 @@
 
 // CVRMainPPage
 
-class __declspec(uuid("DA46D181-07D6-441D-B314-019AEB10148A"))
+class __declspec(uuid("701EF6A6-7ACE-4820-820C-7E553EBB1DFE"))
 	CVRMainPPage : public CBasePropertyPage, public CWindow
 {
 	CComQIPtr<IVideoRenderer> m_pVideoRenderer;
@@ -64,7 +64,7 @@ private:
 
 // CVRInfoPPage
 
-class __declspec(uuid("D697132B-FCA4-4401-8869-D3B39D0750DB"))
+class __declspec(uuid("56837BB8-7DAA-4B24-BEE1-5487A7C744A3"))
 	CVRInfoPPage : public CBasePropertyPage, public CWindow
 {
 	HFONT m_hMonoFont = nullptr;

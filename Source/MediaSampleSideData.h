@@ -21,6 +21,7 @@
 
 #include <IMediaSideData.h>
 #include <map>
+#include "GpuPulse.h"
 
 struct SideDataGUIDComparer
 {
@@ -31,7 +32,7 @@ struct SideDataGUIDComparer
   }
 };
 
-class CMediaSampleSideData : public CMediaSample, public IMediaSideData
+class CMediaSampleSideData : public CMediaSample, public IMediaSideData, public frelio::ISample, public frelio::IPulse
 {
 public:
   CMediaSampleSideData(LPCTSTR pName, CBaseAllocator *pAllocator, HRESULT *phr, LPBYTE pBuffer, LONG length);
@@ -45,6 +46,25 @@ public:
   STDMETHODIMP GetSideData(GUID guidType, const BYTE **pData, size_t *pSize);
 
 private:
+  CComPtr<frelio::IFrame> m_frame;
+  frelio::PulseFn m_pulse = nullptr;
+  frelio::TimingFn m_timing = nullptr;
+  bool STDMETHODCALLTYPE Begin(int frameUs, int refreshUs) noexcept override {
+    return m_timing && m_timing(m_ticket, frameUs, refreshUs);
+  }
+  INT64 m_ticket = 0;
+  void STDMETHODCALLTYPE Notify(int stage) noexcept override {
+    if (m_pulse && !m_pulse(m_ticket, stage) && (stage == 4 || stage == 5)) {
+      // Attach owns a local Lease. Its normal release can account for a
+      // missed consumption callback without making Present wait for a lock.
+      static_cast<frelio::Lease*>(m_frame.p)->deferConsumption(stage);
+    }
+  }
+  bool m_hostReady = false;
+  STDMETHODIMP Attach(HMODULE bridge, INT64 ticket, int w, int h, int bits, int pitch) override;
+  STDMETHODIMP Frame(frelio::IFrame **out) override;
+  STDMETHODIMP GetPointer(BYTE **ptr) override;
+  STDMETHODIMP GetProperties(DWORD size, BYTE *props) override;
   void ReleaseSideData();
 
   struct SideDataEntry {

@@ -24,6 +24,7 @@
 #include <mfidl.h>
 #include <memory>
 #include <ID3DVideoMemoryConfiguration.h>
+#include "SurfaceOptions.h"
 
 class CMpcVideoRenderer;
 class CCustomAllocator;
@@ -33,6 +34,7 @@ class CVideoRendererInputPin
 	, public IMFGetService
 	, public IDirectXVideoMemoryConfiguration
 	, public ID3D11DecoderConfiguration
+	, public frelio::IInput
 {
 private:
 	friend class CCustomAllocator;

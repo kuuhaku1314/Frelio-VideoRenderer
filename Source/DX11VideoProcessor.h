@@ -34,6 +34,8 @@
 #include "SubPic/DX11SubPic.h"
 
 #include <atomic>
+#include "GpuInput.h"
+#include "GpuPulse.h"
 
 #define TEST_SHADER 0
 
@@ -47,6 +49,15 @@ private:
 
 	// Direct3D 11
 	CComPtr<ID3D11Device1>        m_pDevice;
+	bool m_privateDevice = false;
+	UINT m_savedFrameLatency = 0;
+	bool m_trialFlipActive = false;
+	HANDLE m_presentTimer = nullptr;
+	bool m_timerUnavailable = false;
+	const bool m_precisePresent = frelio::enabled(L"FRELIO_MPC_PRECISE");
+	bool WaitForPresent(REFERENCE_TIME start);
+	HRESULT RenderFrame(int field, REFERENCE_TIME frameStartTime, frelio::IPulse* pulse);
+	HRESULT CopySample(IMediaSample* pSample, bool& gpuOutput);
 	CComPtr<ID3D11DeviceContext1> m_pDeviceContext;
 	CComPtr<ID3D11SamplerState>   m_pSamplerPoint;
 	CComPtr<ID3D11SamplerState>   m_pSamplerLinear;
@@ -68,6 +79,13 @@ private:
 #endif
 
 	Tex11Video_t m_TexSrcVideo; // for copy of frame
+	// Frelio: two CPU-writable surfaces, not a queue of presentation samples.
+	CComPtr<ID3D11Texture2D> m_cpuUpload[2];
+	unsigned m_uploadIndex = 0;
+	bool m_useStaging = false;
+	bool m_stagingFailed = false;
+	bool m_fastUpload = false;
+	frelio::Textures m_cuda;
 	Tex2D_t m_TexConvertOutput;
 	Tex2D_t m_TexResize;        // for intermediate result of two-pass resize
 	CTex2DRing m_TexsPostScale;
@@ -255,6 +273,7 @@ private:
 
 public:
 	CDX11VideoProcessor(CMpcVideoRenderer* pFilter, const Settings_t& config, HRESULT& hr);
+	void PrimeGpu(IMediaSample* sample);
 	~CDX11VideoProcessor() override;
 
 	int Type() override { return VP_DX11; }
@@ -285,6 +304,7 @@ private:
 
 	void CalcStatsParams() override;
 
+	bool TryStagedUpload(const BYTE* data);
 	HRESULT MemCopyToTexSrcVideo(const BYTE* srcData, const int srcPitch);
 
 	bool Preferred10BitOutput() {
@@ -295,7 +315,7 @@ private:
 	bool ToggleHDR(const DisplayConfig_t& displayConfig, const bool bEnableAdvancedColor);
 
 public:
-	HRESULT SetDevice(ID3D11Device *pDevice, ID3D11DeviceContext *pContext);
+	HRESULT SetDevice(ID3D11Device *pDevice, ID3D11DeviceContext *pContext, bool privateDevice = false);
 	HRESULT InitSwapChain(bool bWindowChanged);
 
 	BOOL VerifyMediaType(const CMediaType* pmt) override;
@@ -308,7 +328,6 @@ public:
 	BOOL GetAlignmentSize(const CMediaType& mt, SIZE& Size) override;
 
 	HRESULT ProcessSample(IMediaSample* pSample) override;
-	HRESULT CopySample(IMediaSample* pSample);
 	// Render: 1 - render first fied or progressive frame, 2 - render second fied, 0 or other - forced repeat of render.
 	HRESULT Render(int field, const REFERENCE_TIME frameStartTime) override;
 	HRESULT FillBlack() override;

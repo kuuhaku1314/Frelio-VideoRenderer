@@ -125,18 +125,18 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "MPC-BE Team"
-            VALUE "FileDescription", "MPC Video Renderer"
+            VALUE "CompanyName", "Frelio / MPC-BE Team"
+            VALUE "FileDescription", "Frelio Video Renderer"
             VALUE "FileVersion", VERSION_STR
-            VALUE "InternalName", "MpcVideoRenderer"
+            VALUE "InternalName", "FrelioVideoRenderer"
             VALUE "LegalCopyright", "Copyright 2018-2026"
 #ifdef _WIN64
 
-            VALUE "OriginalFilename", "MpcVideoRenderer64.ax"
+            VALUE "OriginalFilename", "FrelioVideoRenderer64.ax"
 #else
-            VALUE "OriginalFilename", "MpcVideoRenderer.ax"
+            VALUE "OriginalFilename", "FrelioVideoRenderer.ax"
 #endif
-            VALUE "ProductName", "MPC Video Renderer"
+            VALUE "ProductName", "Frelio Video Renderer"
             VALUE "ProductVersion", VERSION_STR
         END
     END

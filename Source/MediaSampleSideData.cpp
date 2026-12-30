@@ -35,6 +35,10 @@ STDMETHODIMP CMediaSampleSideData::QueryInterface(REFIID riid, __deref_out void 
   CheckPointer(ppv, E_POINTER);
   ValidateReadWritePtr(ppv, sizeof(PVOID));
 
+  if (riid == __uuidof(frelio::IPulse))
+    return GetInterface(static_cast<frelio::IPulse*>(this), ppv);
+  if (riid == __uuidof(frelio::ISample))
+    return GetInterface(static_cast<frelio::ISample*>(this), ppv);
   if (riid == __uuidof(IMediaSideData)) {
     return GetInterface((IMediaSideData*) this, ppv);
   }
@@ -67,6 +71,11 @@ STDMETHODIMP_(ULONG) CMediaSampleSideData::Release()
     m_dwTypeSpecificFlags = 0;
     m_dwStreamId = AM_STREAM_MEDIA;
 
+    m_hostReady = false;
+    m_pulse = nullptr;
+    m_timing = nullptr;
+    m_ticket = 0;
+    m_frame.Release();
     ReleaseSideData();
 
     /* This may cause us to be deleted */
@@ -146,4 +155,58 @@ STDMETHODIMP CMediaSampleSideData::GetSideData(GUID guidType, const BYTE **pData
   }
 
   return E_FAIL;
+}
+
+STDMETHODIMP CMediaSampleSideData::Attach(HMODULE bridge, INT64 ticket, int w, int h, int bits, int pitch)
+{
+  if (!bridge || m_frame || h <= 0 || w <= 0 || pitch <= 0 ||
+      INT64(pitch) * (INT64(h) + h / 2) > m_cbBuffer) return E_INVALIDARG;
+  auto *frame = new(std::nothrow) frelio::Lease(bridge, ticket, w, h, bits, pitch);
+  if (!frame) return E_OUTOFMEMORY;
+  if (!frame->valid()) {
+    frame->Release();
+    return E_FAIL;
+  }
+  m_frame.Attach(frame);
+  // The lease pins this exact module until the sample releases the callback.
+  // Resolve the optional export on delivery, never in the Present path.
+  // Only a matching bridge can opt in to the per-sample timing protocol.
+  if (frelio::pulseEnabled()) {
+    m_timing = reinterpret_cast<frelio::TimingFn>(GetProcAddress(bridge, "FrelioGpuTiming"));
+  }
+  m_pulse = reinterpret_cast<frelio::PulseFn>(GetProcAddress(bridge, "FrelioGpuPulse"));
+  m_ticket = ticket;
+  return S_OK;
+}
+
+STDMETHODIMP CMediaSampleSideData::Frame(frelio::IFrame **out)
+{
+  if (!out) return E_POINTER;
+  *out = nullptr;
+  return m_frame ? m_frame.CopyTo(out) : S_FALSE;
+}
+
+STDMETHODIMP CMediaSampleSideData::GetPointer(BYTE **ptr)
+{
+  if (!ptr) return E_POINTER;
+  *ptr = nullptr;
+  CAutoLock lock(&m_csSideData);
+  if (m_frame && !m_hostReady) {
+    if (m_frame->Read(m_pBuffer, m_cbBuffer) != S_OK) return E_FAIL;
+    m_hostReady = true;
+  }
+  return CMediaSample::GetPointer(ptr);
+}
+
+STDMETHODIMP CMediaSampleSideData::GetProperties(DWORD size, BYTE *props)
+{
+  CAutoLock lock(&m_csSideData);
+  const auto hr = CMediaSample::GetProperties(size, props);
+  // Only the directly connected renderer can receive this sample. DirectShow
+  // asks for the flags during PrepareReceive, long before it needs pixels.
+  if (SUCCEEDED(hr) && m_frame && !m_hostReady && size > offsetof(AM_SAMPLE2_PROPERTIES, pbBuffer)) {
+    const size_t pos = offsetof(AM_SAMPLE2_PROPERTIES, pbBuffer);
+    memset(props + pos, 0, std::min<size_t>(size - pos, sizeof(BYTE*)));
+  }
+  return hr;
 }

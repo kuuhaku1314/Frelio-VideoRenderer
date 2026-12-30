@@ -38,6 +38,10 @@ STDMETHODIMP CVideoRendererInputPin::NonDelegatingQueryInterface(REFIID riid, vo
 {
 	CheckPointer(ppv, E_POINTER);
 
+	if (riid == __uuidof(frelio::IInput) && m_pBaseRenderer->m_VideoProcessor->Type() == VP_DX11
+			&& !frelio::enabled(L"FRELIO_MPCVR_STOCK")) {
+		return GetInterface(static_cast<frelio::IInput*>(this), ppv);
+	}
 	if (riid == __uuidof(IMFGetService) && m_pBaseRenderer->m_VideoProcessor->Type() == VP_DX9) {
 		return GetInterface((IMFGetService*)this, ppv);
 	}

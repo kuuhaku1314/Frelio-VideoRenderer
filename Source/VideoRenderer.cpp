@@ -33,7 +33,7 @@
 
 #define WM_SWITCH_FULLSCREEN (WM_APP + 0x1000)
 
-#define OPT_REGKEY_VIDEORENDERER           L"Software\\MPC-BE Filters\\MPC Video Renderer"
+#define OPT_REGKEY_VIDEORENDERER           L"Software\\Frelio\\Video Renderer"
 #define OPT_UseD3D11                       L"UseD3D11"
 #define OPT_ShowStatistics                 L"ShowStatistics"
 #define OPT_ResizeStatistics               L"ResizeStatistics"
@@ -70,10 +70,10 @@
 #define OPT_DisplayNits                    L"DisplayNits"
 
 static std::atomic_int g_nInstance = 0;
-static const wchar_t g_szClassName[] = L"VRWindow";
+static const wchar_t g_szClassName[] = L"FrelioVideoRendererWindow";
 
-LPCWSTR g_pszOldParentWndProc = L"OldParentWndProc";
-LPCWSTR g_pszThis = L"This";
+LPCWSTR g_pszOldParentWndProc = L"FrelioVideoRenderer.OldParentWndProc";
+LPCWSTR g_pszThis = L"FrelioVideoRenderer.This";
 
 static void RemoveParentWndProc(HWND hWnd)
 {
@@ -156,7 +156,7 @@ static LRESULT CALLBACK ParentWndProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM
 //
 
 CMpcVideoRenderer::CMpcVideoRenderer(LPUNKNOWN pUnk, HRESULT* phr)
-	: CBaseVideoRenderer2(__uuidof(this), L"MPC Video Renderer", pUnk, phr)
+	: CBaseVideoRenderer2(__uuidof(this), L"Frelio Video Renderer", pUnk, phr)
 {
 	DLog(L"CMpcVideoRenderer::CMpcVideoRenderer()");
 
@@ -248,7 +248,7 @@ CMpcVideoRenderer::CMpcVideoRenderer(LPUNKNOWN pUnk, HRESULT* phr)
 			m_Sets.bDeintBlend = !!dw;
 		}
 		if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_SwapEffect, dw)) {
-			m_Sets.iSwapEffect = discard<int>(dw, SWAPEFFECT_Flip, SWAPEFFECT_Discard, SWAPEFFECT_Flip);
+			m_Sets.iSwapEffect = discard<int>(dw, SWAPEFFECT_Discard, SWAPEFFECT_Discard, SWAPEFFECT_Flip);
 		}
 		if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_ExclusiveFullscreen, dw)) {
 			m_Sets.bExclusiveFS = !!dw;
@@ -531,6 +531,22 @@ HRESULT CMpcVideoRenderer::DoRenderSample(IMediaSample* pSample)
 	return hr;
 }
 
+BOOL CMpcVideoRenderer::ScheduleSample(IMediaSample* pSample)
+{
+	// PrepareReceive already holds the renderer lock here. Re-entering it
+	// *after* PrepareReceive can deadlock BeginFlush, which holds that lock
+	// while waiting for Receive to complete. Never overrule a rejected frame.
+	const BOOL accepted = CBaseVideoRenderer2::ScheduleSample(pSample);
+#ifdef FRELIO_TRACE
+	pacing::mark(pacing::Accepted);
+#endif
+	if (accepted && m_State == State_Running && m_filterState == State_Running && !m_bFlushing
+			&& m_VideoProcessor->Type() == VP_DX11 && frelio::enabled(L"FRELIO_GPU_EARLY")) {
+		static_cast<CDX11VideoProcessor*>(m_VideoProcessor.get())->PrimeGpu(pSample);
+	}
+	return accepted;
+}
+
 HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 {
 	// override CBaseRenderer::Receive() for the implementation of the search during the pause
@@ -544,7 +560,13 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 
 	// It may return VFW_E_SAMPLE_REJECTED code to say don't bother
 
+#ifdef FRELIO_TRACE
+	pacing::Trace trace(m_pacing, pSample);
+#endif
 	HRESULT hr = PrepareReceive(pSample);
+#ifdef FRELIO_TRACE
+	pacing::mark(pacing::Prepare);
+#endif
 	ASSERT(m_bInReceive == SUCCEEDED(hr));
 	if (FAILED(hr)) {
 		if (hr == VFW_E_SAMPLE_REJECTED) {
@@ -581,6 +603,9 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 	// will lock the critical section and check we can still render the data
 
 	hr = WaitForRenderTime();
+#ifdef FRELIO_TRACE
+	pacing::mark(pacing::Clock);
+#endif
 	if (FAILED(hr)) {
 		m_bInReceive = FALSE;
 		return NOERROR;
@@ -605,6 +630,9 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 	// Deal with this sample
 
 	if (m_State == State_Running) {
+#ifdef FRELIO_TRACE
+		pacing::mark(pacing::Locks);
+#endif
 		Render(m_pMediaSample);
 	}
 
@@ -627,6 +655,20 @@ void CMpcVideoRenderer::UpdateDisplayInfo()
 	} else {
 		m_bPrimaryDisplay = false;
 	}
+
+	const auto& rate = m_DisplayConfig.refreshRate;
+	wchar_t original[2]{};
+	const bool optOut = GetEnvironmentVariableW(L"FRELIO_MPCVR_STOCK", original, 2) == 1 && original[0] == L'1';
+	const bool fast = ret && !optOut && m_VideoProcessor->Type() == VP_DX11 && rate.Denominator
+		&& rate.Numerator >= 100ull * rate.Denominator;
+	m_highRefresh.store(fast, std::memory_order_relaxed);
+	const auto half = fast && frelio::enabled(L"FRELIO_MPC_TIMING")
+		? int((5000000ull * rate.Denominator + rate.Numerator / 2) / rate.Numerator) : 0;
+	m_halfRefreshTicks.store(half, std::memory_order_relaxed);
+	// Display cadence is independent of the high-refresh clock adjustment.
+	const auto feedbackUs = ret && !optOut && rate.Numerator && rate.Denominator
+		? int((1000000ull * rate.Denominator + rate.Numerator / 2) / rate.Numerator) : 0;
+	m_feedbackRefreshUs.store(feedbackUs, std::memory_order_relaxed);
 
 	m_VideoProcessor->SetDisplayInfo(m_DisplayConfig, m_bPrimaryDisplay, m_bExclusiveScreen);
 }
@@ -1754,7 +1796,7 @@ STDMETHODIMP CMpcVideoRenderer::GetString(LPCSTR field, LPWSTR* value, int* char
 	std::wstring str;
 
 	if (!strcmp(field, "name")) {
-		str = L"MPC Video Renderer";
+		str = L"Frelio Video Renderer";
 	}
 	else if (!strcmp(field, "version")) {
 		str = _CRT_WIDE(VERSION_STR);

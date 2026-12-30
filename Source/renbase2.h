@@ -1,6 +1,7 @@
 #pragma once
 
 #include "FrameStats.h"
+#include <atomic>
 
 // based on CBaseVideoRenderer from DirectShow base classes
 
@@ -144,6 +145,11 @@ protected:
                                     // else time of last streaming session
                                     // used for property page statistics
 
+	// Frelio experimental upload path. Published by the window thread.
+	std::atomic<bool> m_highRefresh{false};
+	std::atomic<int> m_halfRefreshTicks{0};
+	std::atomic<int> m_feedbackRefreshUs{0};
+
 	CFrameStats m_FrameStats; // Used to measure the frame rate of the input video
 	CDrawStats  m_DrawStats;  // Used to measure the frame rate of the input video
 
@@ -154,6 +160,13 @@ public:
                        __inout HRESULT *phr);        // General OLE return code
 
     ~CBaseVideoRenderer2();
+
+	int FeedbackRefreshUs() const { return m_feedbackRefreshUs.load(std::memory_order_relaxed); }
+	int HalfRefreshTicks() const { return m_halfRefreshTicks.load(std::memory_order_relaxed); }
+
+	bool HighRefresh(REFERENCE_TIME duration) const {
+		return duration > 0 && duration < 125000 && m_highRefresh.load(std::memory_order_relaxed);
+	}
 
     // IQualityControl methods - Notify allows audio-video throttling
 
